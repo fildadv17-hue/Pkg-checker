@@ -1,0 +1,37 @@
+name: APK PKG Check & Repair
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'Přímá URL adresa APK/PKG souboru'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  process-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stáhnout repozitář
+        uses: actions/checkout@v4
+
+      - name: Nastavit Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Nainstalovat zip nástroje
+        run: sudo apt-get update && sudo apt-get install -y zip unzip
+
+      - name: Stáhnout, zkontrolovat a opravit APK
+        run: python apk_pkg_tool.py download "${{ github.event.inputs.apk_url }}" -o output.apk --fix
+
+      - name: Nahrát výsledek jako Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-apk
+          path: "*.apk"
+          
