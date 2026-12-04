@@ -1,0 +1,72 @@
+name: APK 50GB Split, Check, Auto-Fix & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Tag pro vydani (napr. v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  apk-50gb-pipeline:
+    # Pro 50GB soubory pouzij [self-hosted] nebo Larger Runner (bezny ubuntu-latest ma jen ~14 GB mista)
+    runs-on: self-hosted
+
+    steps:
+      - name: Stazeni repozitare
+        uses: actions/checkout@v4
+
+      - name: Kontrola integrity, oprava a rozdeleni po 1.9 GB
+        run: |
+          shopt -s globstar nullglob
+          mkdir -p dist_parts
+
+          for apk in **/*.apk; do
+            echo "=== Kontroluji: $apk ==="
+            if [ -f "./apk_manager.py" ]; then
+              python3 apk_manager.py check "$apk" --auto-fix
+            else
+              if ! unzip -tq "$apk"; then
+                echo "[WARN] Poskozeno, opravuji..."
+                zip -FF "$apk" --out "${apk%.apk}_fixed.apk" -y
+              fi
+            fi
+
+            TARGET="$apk"
+            if [ -f "${apk%.apk}_fixed.apk" ]; then
+              TARGET="${apk%.apk}_fixed.apk"
+            fi
+
+            BASE_NAME=$(basename "$TARGET")
+            FILE_SIZE=$(stat -c%s "$TARGET")
+            MAX_PART_SIZE=$((1900 * 1024 * 1024))
+
+            sha256sum "$TARGET" | awk '{print $1 "  " "'"$BASE_NAME"'"}' >> dist_parts/checksums.sha256
+
+            if [ "$FILE_SIZE" -gt "$MAX_PART_SIZE" ]; then
+              echo "[INFO] Soubor ma $((FILE_SIZE / 1024 / 1024)) MB -> delim na casti po 1.9 GB..."
+              split -b 1900M -d -a 3 "$TARGET" "dist_parts/${BASE_NAME}.part"
+            else
+              cp "$TARGET" "dist_parts/${BASE_NAME}"
+            fi
+          done
+
+          ls -lh dist_parts/
+
+      - name: Nahrani vsech casti do GitHub Releases (az 50 GB+ celkem)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: Release ${{ github.event.inputs.release_tag || github.ref_name }}
+          files: dist_parts/*
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          
