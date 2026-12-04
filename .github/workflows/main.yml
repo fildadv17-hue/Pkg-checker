@@ -1,72 +1,145 @@
-name: APK 50GB Split, Check, Auto-Fix & Release
+name: APK Check, Auto-Fix & Release (Bez serveru)
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: 'Tag pro vydani (napr. v1.0.0)'
+      apk_url:
+        description: 'Volitelný přímý odkaz ke stažení APK (nech prázdné, pokud už máš APK v repozitáři)'
         required: false
-        default: 'v1.0.0'
+        default: ''
+      release_tag:
+        description: 'Název vydání / tagu (např. v1.0.1)'
+        required: false
+        default: 'v1.0.1'
 
 permissions:
   contents: write
 
 jobs:
-  apk-50gb-pipeline:
-    # Pro 50GB soubory pouzij [self-hosted] nebo Larger Runner (bezny ubuntu-latest ma jen ~14 GB mista)
-    runs-on: self-hosted
+  fix-and-release-apk:
+    runs-on: ubuntu-latest
 
     steps:
-      - name: Stazeni repozitare
+      - name: Stažení repozitáře
         uses: actions/checkout@v4
 
-      - name: Kontrola integrity, oprava a rozdeleni po 1.9 GB
+      - name: Stažení APK z odkazu (pokud byl zadán)
+        if: ${{ inputs.apk_url != '' }}
         run: |
-          shopt -s globstar nullglob
-          mkdir -p dist_parts
+          mkdir -p input_apks
+          curl -L -o input_apks/downloaded.apk "${{ inputs.apk_url }}"
+          ls -lh input_apks/
 
-          for apk in **/*.apk; do
-            echo "=== Kontroluji: $apk ==="
-            if [ -f "./apk_manager.py" ]; then
-              python3 apk_manager.py check "$apk" --auto-fix
+      - name: Kontrola poškození a automatická oprava APK
+        run: |
+          python3 - << 'EOF'
+          import glob, os, shutil, zipfile, zlib
+
+          os.makedirs("dist_apks", exist_ok=True)
+          apk_files = glob.glob("**/*.apk", recursive=True)
+          apk_files = [f for f in apk_files if not f.startswith("dist_apks/")]
+
+          if not apk_files:
+              raise SystemExit("[CHYBA] Nebyl nalezen žádný .apk soubor v repozitáři ani přes odkaz.")
+
+          def is_healthy(path):
+              try:
+                  with zipfile.ZipFile(path, "r") as zf:
+                      if "AndroidManifest.xml" not in zf.namelist():
+                          return False, "Chybí AndroidManifest.xml"
+                      bad = zf.testzip()
+                      if bad is not None:
+                          return False, f"Poškozený soubor uvnitř APK: {bad}"
+                  return True, "OK"
+              except Exception as e:
+                  return False, str(e)
+
+          def fix_apk(src, dst):
+              tmp = dst + ".tmp"
+              recovered = 0
+              try:
+                  with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as zout:
+                      for item in zin.infolist():
+                          try:
+                              ctype = zipfile.ZIP_STORED if (item.filename == "resources.arsc" or item.filename.endswith(".so")) else zipfile.ZIP_DEFLATED
+                              info = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+                              info.compress_type = ctype
+                              with zin.open(item.filename, "r") as f_in, zout.open(info, "w") as f_out:
+                                  shutil.copyfileobj(f_in, f_out, 1024 * 1024)
+                              recovered += 1
+                          except Exception as e:
+                              print(f"[WARN] Přeskakuji poškozenou položku {item.filename}: {e}")
+              except zipfile.BadZipFile:
+                  print("[WARN] Poškozená hlavička ZIP, zkouším opravu přes zip -FF...")
+                  os.system(f'zip -FF "{src}" --out "{tmp}" -y')
+                  if os.path.exists(tmp):
+                      recovered = 1
+
+              if recovered == 0 or not os.path.exists(tmp):
+                  raise RuntimeError(f"Soubor {src} je příliš poškozený a nelze ho opravit.")
+              shutil.move(tmp, dst)
+
+          for apk in apk_files:
+              print(f"=== Kontroluji: {apk} ===")
+              ok, msg = is_healthy(apk)
+              base = os.path.basename(apk)
+              out_path = os.path.join("dist_apks", base)
+
+              if ok:
+                  print(f"[OK] {apk} je v pořádku.")
+                  shutil.copy2(apk, out_path)
+              else:
+                  print(f"[WARN] {apk} je poškozené ({msg}) -> opravuji...")
+                  fixed_path = os.path.join("dist_apks", base.replace(".apk", "_fixed.apk"))
+                  fix_apk(apk, fixed_path)
+                  ok2, msg2 = is_healthy(fixed_path)
+                  print(f"[INFO] Stav po opravě: {ok2} ({msg2})")
+          EOF
+
+      - name: Zarovnání a podpis APK (aby šlo nainstalovat v mobilu)
+        run: |
+          SDK_DIR="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools"
+          if [ -d "$SDK_DIR" ]; then
+            BUILD_TOOLS=$(ls -d "$SDK_DIR"/* | sort -V | tail -n 1)
+            export PATH="$BUILD_TOOLS:$PATH"
+          fi
+
+          if command -v zipalign >/dev/null 2>&1 && command -v apksigner >/dev/null 2>&1; then
+            keytool -genkey -v -keystore debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+            for apk in dist_apks/*.apk; do
+              zipalign -p -f 4 "$apk" "${apk}.aligned"
+              mv "${apk}.aligned" "$apk"
+              apksigner sign --ks debug.keystore --ks-pass pass:android --key-pass pass:android "$apk"
+              echo "[OK] Podepsáno: $apk"
+            done
+          else
+            echo "[INFO] Android build-tools nenalezeny, přeskakuji podpis."
+          fi
+
+      - name: Rozdělení jen pokud má soubor přes 1.9 GB
+        run: |
+          mkdir -p release_files
+          MAX_SIZE=$((1900 * 1024 * 1024))
+          for apk in dist_apks/*.apk; do
+            SIZE=$(stat -c%s "$apk")
+            NAME=$(basename "$apk")
+            if [ "$SIZE" -gt "$MAX_SIZE" ]; then
+              split -b 1900M -d -a 3 "$apk" "release_files/${NAME}.part"
             else
-              if ! unzip -tq "$apk"; then
-                echo "[WARN] Poskozeno, opravuji..."
-                zip -FF "$apk" --out "${apk%.apk}_fixed.apk" -y
-              fi
-            fi
-
-            TARGET="$apk"
-            if [ -f "${apk%.apk}_fixed.apk" ]; then
-              TARGET="${apk%.apk}_fixed.apk"
-            fi
-
-            BASE_NAME=$(basename "$TARGET")
-            FILE_SIZE=$(stat -c%s "$TARGET")
-            MAX_PART_SIZE=$((1900 * 1024 * 1024))
-
-            sha256sum "$TARGET" | awk '{print $1 "  " "'"$BASE_NAME"'"}' >> dist_parts/checksums.sha256
-
-            if [ "$FILE_SIZE" -gt "$MAX_PART_SIZE" ]; then
-              echo "[INFO] Soubor ma $((FILE_SIZE / 1024 / 1024)) MB -> delim na casti po 1.9 GB..."
-              split -b 1900M -d -a 3 "$TARGET" "dist_parts/${BASE_NAME}.part"
-            else
-              cp "$TARGET" "dist_parts/${BASE_NAME}"
+              cp "$apk" "release_files/${NAME}"
             fi
           done
+          ls -lh release_files/
 
-          ls -lh dist_parts/
-
-      - name: Nahrani vsech casti do GitHub Releases (az 50 GB+ celkem)
+      - name: Publikování do GitHub Releases (ke stažení přímo v prohlížeči)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
-          name: Release ${{ github.event.inputs.release_tag || github.ref_name }}
-          files: dist_parts/*
-          generate_release_notes: true
+          tag_name: ${{ inputs.release_tag }}
+          name: Release ${{ inputs.release_tag }}
+          files: release_files/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           
