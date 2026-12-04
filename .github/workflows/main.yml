@@ -3,7 +3,7 @@ name: APK Check, Auto-Fix & Release (Bez serveru)
 on:
   workflow_dispatch:
     inputs:
-      apk_url:
+      apk_url:https://f-droid.org/F-Droid.apk
         description: 'Volitelný přímý odkaz ke stažení APK (nech prázdné, pokud už máš APK v repozitáři)'
         required: false
         default: ''
